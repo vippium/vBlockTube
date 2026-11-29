@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         vBlockTube
 // @namespace    https://www.github.com/vippium/
-// @version      2.1.0
+// @version      2.2.0
 // @description  Blocks YouTube ads and provides enhanced features for a better viewing experience.
 // @author       vippium
 // @match        https://www.youtube.com/*
@@ -686,6 +686,8 @@
                          init_disable_saturated_hover();
                          init_disable_play_on_hover();
                          init_return_dislike();
+                         init_restore_action_labels();
+                         init_hide_members_only();
                          init_settings_button();
                          init_disable_end_cards();
                          init_interruptions_remover();
@@ -699,6 +701,8 @@
                          init_disable_saturated_hover();
                          init_disable_play_on_hover();
                          init_disable_end_cards();
+                         init_restore_action_labels();
+                         init_hide_members_only();
                      };
                      GM_addValueChangeListener(channel_id, hoverToggleListener);
                  });
@@ -3387,6 +3391,262 @@
                                               unsafeWindow.__yt_saturated_hover_listeners = [navListener, darkListener];
              }
 
+            // vbt:begin action_labels
+            function init_restore_action_labels() {
+                const doc = unsafeWindow.document;
+                const STYLE_ID = "vbt-action-labels-style";
+                const st = (unsafeWindow.__vbt_action_labels = unsafeWindow.__vbt_action_labels || {
+                    observer: null,
+                    navListener: null,
+                    raf: 0,
+                    timer: 0,
+                    nudges: [],
+                    settleUntil: 0,
+                });
+
+                if (st.observer) {
+                    st.observer.disconnect();
+                    st.observer = null;
+                }
+                if (st.navListener) {
+                    unsafeWindow.removeEventListener("yt-navigate-finish", st.navListener);
+                    st.navListener = null;
+                }
+                if (st.raf) {
+                    cancelAnimationFrame(st.raf);
+                    st.raf = 0;
+                }
+                if (st.timer) {
+                    clearTimeout(st.timer);
+                    st.timer = 0;
+                }
+                st.nudges.forEach(clearTimeout);
+                st.nudges = [];
+
+                // Ask YouTube to re-run its responsive layout (same as resizing the window).
+                // This is what moves the last button into the 3-dot menu when the row is full.
+                const nudge = () => {
+                    st.nudges.forEach(clearTimeout);
+                    st.nudges = [0, 300, 1000].map((ms) =>
+                        setTimeout(() => unsafeWindow.dispatchEvent(new Event("resize")), ms),
+                    );
+                };
+
+                const hadLabels = doc.querySelector(".vbt-al-text") !== null;
+                doc.getElementById(STYLE_ID)?.remove();
+                doc.querySelectorAll(".vbt-al-text").forEach((n) => n.remove());
+                doc.querySelectorAll("button.vbt-al-on").forEach((n) => n.classList.remove("vbt-al-on"));
+                if (hadLabels) nudge();
+
+                if (user_data.restore_action_labels !== "on") return;
+
+                // On a fresh page load, wait for YouTube to finish its first layout pass
+                // before widening the buttons. When toggled later the page is already settled.
+                let fresh = false;
+                try {
+                    fresh = unsafeWindow.performance.now() < 8000;
+                } catch (e) {}
+                st.settleUntil = Date.now() + (fresh ? 2000 : 0);
+
+                const style = doc.createElement("style");
+                style.id = STYLE_ID;
+                style.textContent = `
+                button.vbt-al-on {
+                    display: inline-flex !important;
+                    align-items: center !important;
+                    width: auto !important;
+                    min-width: 0 !important;
+                    gap: 6px !important;
+                    padding-inline: 12px 16px !important;
+                }
+                .vbt-al-text {
+                    font: 500 14px/36px Roboto, Arial, sans-serif;
+                    white-space: nowrap;
+                    color: inherit;
+                    margin: 0 !important;
+                }
+                `;
+                (doc.head || doc.documentElement).appendChild(style);
+
+                // One explicit rule per button. A button only gets a label if a rule matches it.
+                const RULES = [
+                    { label: "Download", test: (btn, raw) => !!btn.closest("ytd-download-button-renderer") || /^download\b/i.test(raw) },
+                    { label: "Share", test: (btn, raw) => /^share\b/i.test(raw) },
+                    { label: "Save", test: (btn, raw) => /^save\b/i.test(raw) },
+                    { label: "Clip", test: (btn, raw) => /^clip\b/i.test(raw) },
+                    { label: "Thanks", test: (btn, raw) => /^thanks\b/i.test(raw) },
+                    { label: "Ask", test: (btn, raw) => /^ask\b/i.test(raw) },
+                    { label: "Remix", test: (btn, raw) => /^remix\b/i.test(raw) },
+                ];
+                const EXCLUDE =
+                    "like-button-view-model, dislike-button-view-model, segmented-like-dislike-button-view-model, " +
+                    "#owner, ytd-menu-popup-renderer, tp-yt-paper-listbox, ytd-popup-container, tp-yt-iron-dropdown";
+                const SELECTOR = [
+                    "ytd-watch-metadata #actions button",
+                    "ytd-watch-metadata #top-level-buttons-computed button",
+                ].join(",");
+
+                const schedule = () => {
+                    if (!st.raf) st.raf = requestAnimationFrame(ensure);
+                };
+
+                const ensure = () => {
+                    st.raf = 0;
+                    if (user_data.restore_action_labels !== "on") return;
+                    if (unsafeWindow.location.pathname !== "/watch") return;
+
+                    const wait = st.settleUntil - Date.now();
+                    if (wait > 0) {
+                        clearTimeout(st.timer);
+                        st.timer = setTimeout(schedule, wait + 50);
+                        return;
+                    }
+
+                    let changed = false;
+                    doc.querySelectorAll(SELECTOR).forEach((btn) => {
+                        if (btn.closest(EXCLUDE)) return;
+
+                        const raw = (btn.getAttribute("aria-label") || btn.getAttribute("title") || "").trim();
+                        const rule = RULES.find((r) => r.test(btn, raw));
+                        if (!rule) return;
+
+                        // Button already shows a native label (wide layouts, or YouTube reverts this)
+                        const native = btn.querySelector(
+                            ".yt-spec-button-shape-next__button-text-content, .ytSpecButtonShapeNextButtonTextContent:not(.vbt-al-text)",
+                        );
+                        if (native && native.textContent.trim()) return;
+
+                        let el = btn.querySelector(".vbt-al-text");
+                        if (!el) {
+                            el = doc.createElement("div");
+                            el.className = "ytSpecButtonShapeNextButtonTextContent vbt-al-text";
+                            btn.appendChild(el);
+                            changed = true;
+                        }
+                        if (el.textContent !== rule.label) el.textContent = rule.label;
+                        if (!btn.classList.contains("vbt-al-on")) btn.classList.add("vbt-al-on");
+                    });
+
+                    if (changed) nudge();
+                };
+
+                st.navListener = schedule;
+                unsafeWindow.addEventListener("yt-navigate-finish", schedule, { passive: true });
+                st.observer = new MutationObserver(schedule);
+                st.observer.observe(doc.documentElement, { childList: true, subtree: true });
+                schedule();
+            }
+            // vbt:end action_labels
+
+            // vbt:begin members_only
+            function init_hide_members_only() {
+                const doc = unsafeWindow.document;
+                const STYLE_ID = "vbt-members-only-style";
+                const HIDDEN = "vbt-members-hidden";
+                const st = (unsafeWindow.__vbt_members_only = unsafeWindow.__vbt_members_only || {
+                    observer: null,
+                    navListener: null,
+                    raf: 0,
+                    navTimer: 0,
+                    queue: new Set(),
+                });
+
+                if (st.observer) {
+                    st.observer.disconnect();
+                    st.observer = null;
+                }
+                if (st.navListener) {
+                    unsafeWindow.removeEventListener("yt-navigate-finish", st.navListener);
+                    st.navListener = null;
+                }
+                if (st.raf) {
+                    cancelAnimationFrame(st.raf);
+                    st.raf = 0;
+                }
+                if (st.navTimer) {
+                    clearTimeout(st.navTimer);
+                    st.navTimer = 0;
+                }
+                st.queue.clear();
+                doc.getElementById(STYLE_ID)?.remove();
+                doc.querySelectorAll("." + HIDDEN).forEach((n) => n.classList.remove(HIDDEN));
+
+                if (user_data.hide_members_only !== "on") return;
+
+                const style = doc.createElement("style");
+                style.id = STYLE_ID;
+                style.textContent = `.${HIDDEN}{display:none !important;}`;
+                (doc.head || doc.documentElement).appendChild(style);
+
+                const BADGE_TEXTS = ["members only"];
+                // Outer grid/list cells first, so no empty gap is left behind
+                const OUTER_TILES = [
+                    "ytd-rich-item-renderer",
+                    "ytd-video-renderer",
+                    "ytd-grid-video-renderer",
+                    "ytd-compact-video-renderer",
+                    "ytd-playlist-video-renderer",
+                    "ytd-reel-item-renderer",
+                    "ytd-radio-renderer",
+                ].join(",");
+                const INNER_TILES = "yt-lockup-view-model, .yt-lockup-view-model";
+                const BADGES = [
+                    ".yt-badge-shape__text",
+                    ".yt-content-metadata-view-model__badge",
+                    "yt-badge-view-model",
+                    "badge-shape",
+                    ".yt-content-metadata-view-model",
+                ].join(",");
+
+                const isMembersBadge = (el) => {
+                    const txt = (el.textContent || "").toLowerCase();
+                    return BADGE_TEXTS.some((t) => txt.includes(t));
+                };
+
+                const hideFor = (badge) => {
+                    const tile = badge.closest(OUTER_TILES) || badge.closest(INNER_TILES);
+                    if (tile) tile.classList.add(HIDDEN);
+                };
+
+                const scan = (node) => {
+                    const el = node.nodeType === 1 ? node : node.parentElement;
+                    if (!el || !el.isConnected) return;
+                    const own = el.closest(BADGES);
+                    if (own && isMembersBadge(own)) hideFor(own);
+                    if (el.querySelectorAll) {
+                        el.querySelectorAll(BADGES).forEach((b) => {
+                            if (isMembersBadge(b)) hideFor(b);
+                        });
+                    }
+                };
+
+                const flush = () => {
+                    st.raf = 0;
+                    if (user_data.hide_members_only !== "on") return;
+                    const nodes = Array.from(st.queue);
+                    st.queue.clear();
+                    nodes.forEach(scan);
+                };
+                const queueScan = (node) => {
+                    st.queue.add(node);
+                    if (!st.raf) st.raf = requestAnimationFrame(flush);
+                };
+
+                st.observer = new MutationObserver((mutations) => {
+                    for (const m of mutations) m.addedNodes.forEach(queueScan);
+                });
+                st.observer.observe(doc.documentElement, { childList: true, subtree: true });
+
+                st.navListener = () => {
+                    clearTimeout(st.navTimer);
+                    st.navTimer = setTimeout(() => queueScan(doc.body), 300);
+                };
+                unsafeWindow.addEventListener("yt-navigate-finish", st.navListener, { passive: true });
+
+                queueScan(doc.body);
+            }
+            // vbt:end members_only
+
              function init_return_dislike() {
                  const STYLE_ID = "vbt-ryd-style";
                  const API = "https://returnyoutubedislikeapi.com/votes?videoId=";
@@ -5056,6 +5316,8 @@
                                          disable_saturated_hover: "off",
                                          old_player_ui: "off",
                                          restore_red_progress_bar: "on",
+                                         hide_members_only: "on",
+                                         restore_action_labels: "on",
                                          premium_logo: "on",
                                          search_thumbnail_small: "on",
                                          dark_mode: "auto",
@@ -7390,6 +7652,7 @@
  hide("hide_views", "Hide views", "Hides the view count in video cards"),
  hide("hide_thumbnail_badges", "Hide thumbnail badges", "New, 4K and similar badges"),
  { t: "toggle", key: "disable_play_on_hover", legacy: true, label: "Disable play on hover", desc: "Stops video previews playing when hovering a thumbnail" },
+ { t: "toggle", key: "hide_members_only", label: "Hide Members-only videos", desc: "Hides videos with the Members only badge in feeds, search and recommendations", after: () => init_hide_members_only() },
  hide("hide_microphone_icon", "Hide microphone icon"),
  hide("hide_notifications", "Remove notifications (desktop)", "Hides the bell and stops notification requests"),
                                          ],
@@ -7427,6 +7690,7 @@
                                      {
                                          title: "Action bar buttons",
                                          items: [
+                                             { t: "toggle", key: "restore_action_labels", label: "Restore action button labels", desc: "Shows text next to Share, Download, Save, Clip and similar buttons again", after: () => init_restore_action_labels() },
                                              hide("hide_ask_button", "Hide Ask (Gemini)"),
  hide("hide_download_button", "Hide Download"),
  hide("hide_share_button", "Hide Share"),
